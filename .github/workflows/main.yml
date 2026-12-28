@@ -1,0 +1,221 @@
+name: ARTEX Termux Prebuilt (Android)
+
+# - Manual run: Actions tab -> "Run workflow" (works in ANY repo, builds baarai/artex by default)
+# - Tag push (v*): for forks of artex, builds + publishes a Release automatically
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "Source repo to build"
+        default: "baarai/artex"
+      source_ref:
+        description: "Branch / tag / commit"
+        default: "main"
+      make_release:
+        description: "Publish a GitHub Release"
+        type: boolean
+        default: true
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: termux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest   # rsync, zip, unzip, file, sha256sum are preinstalled
+    timeout-minutes: 60
+    steps:
+      - name: Checkout artex source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event_name == 'workflow_dispatch' && inputs.source_repo || github.repository }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref || github.ref }}
+          fetch-depth: 0   # build.sh derives version/revision from git
+
+      - name: Set up Node 22 (Next.js 16 needs >= 20.9)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Set up Go (version from go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Compute version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            v="${GITHUB_REF_NAME#v}"
+          else
+            v="termux-$(date -u +%Y%m%d)-$(git rev-parse --short HEAD)"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Building version: $v"
+
+      - name: Build frontend + cross-compile static binaries + package
+        env:
+          ARTEX_BUILD_VERSION: ${{ steps.ver.outputs.version }}
+          # arm64 = almost all modern phones; arm = old 32-bit ARMv7; amd64 = emulators/x86
+          ARTEX_TARGETS: linux/arm64,linux/arm,linux/amd64
+          ARTEX_COMPRESS: "off"   # NO UPX: some Android kernels reject UPX binaries
+        run: bash ./build.sh --release   # npm ci, next build:static, embedui, CGO_ENABLED=0, -s -w, zips
+
+      - name: Verify binaries are static ARM/x86 Linux
+        run: |
+          file dist/artex-linux-arm64/artex | tee /dev/stderr | grep -q "ARM aarch64"
+          file dist/artex-linux-arm64/artex | grep -q "statically linked"
+          file dist/artex-linux-arm/artex   | grep -q "ARM"
+          file dist/artex-linux-amd64/artex | grep -q "x86-64"
+
+      - name: Inject Termux scripts and repack as .tar.gz
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          mkdir -p bundle/scripts
+
+          cat > bundle/scripts/install-termux.sh <<'INSTALL_EOF'
+          #!/usr/bin/env bash
+          # ARTEX on Termux - one-time setup: PostgreSQL + database + config.json
+          set -euo pipefail
+          cd "$(dirname "$0")"
+
+          if [ -z "${PREFIX:-}" ] || [[ "$PREFIX" != *com.termux* ]]; then
+            echo "[x] Run this inside Termux (install from F-Droid or GitHub, not Play Store)." >&2
+            exit 1
+          fi
+          case "$PWD" in
+            "$HOME"|"$HOME"/*) : ;;
+            *) echo "[x] Move this folder under \$HOME first. /sdcard is noexec, binaries cannot run there." >&2; exit 1 ;;
+          esac
+
+          echo "[*] Installing PostgreSQL..."
+          pkg update -y
+          pkg install -y postgresql
+
+          PGDATA="$PREFIX/var/lib/postgresql"
+          [ -s "$PGDATA/PG_VERSION" ] || initdb -D "$PGDATA"
+          pg_ctl -D "$PGDATA" -l "$PGDATA/server.log" start || true
+          for _ in $(seq 1 30); do
+            pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1 && break
+            sleep 1
+          done
+          createdb -h 127.0.0.1 -p 5432 artex 2>/dev/null || true
+
+          if [ ! -f config.json ]; then
+            cat > config.json <<CFG
+          {
+            "database": {
+              "host": "127.0.0.1",
+              "port": 5432,
+              "user": "$(whoami)",
+              "password": "",
+              "dbname": "artex",
+              "sslmode": "disable"
+            }
+          }
+          CFG
+            echo "[+] Wrote config.json for local Termux PostgreSQL."
+          else
+            echo "[*] Keeping existing config.json."
+          fi
+
+          chmod +x artex start.sh run-termux.sh
+          echo "[+] Done. Start it with:  ./run-termux.sh   ->   http://127.0.0.1:8787"
+          INSTALL_EOF
+
+          cat > bundle/scripts/run-termux.sh <<'RUN_EOF'
+          #!/usr/bin/env bash
+          # Start/stop ARTEX in the background on Termux. Extra args pass to artex (e.g. -addr :9000).
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          PGDATA="$PREFIX/var/lib/postgresql"
+          PIDFILE=".artex-supervisor.pid"
+
+          if [ "${1:-start}" = "stop" ]; then
+            if [ -f "$PIDFILE" ]; then
+              kill -TERM "$(cat "$PIDFILE")" 2>/dev/null || true
+              rm -f "$PIDFILE"
+              echo "[+] ARTEX stopped (PostgreSQL left running)."
+            else
+              echo "[!] No PID file. Try: pkill -f start.sh"
+            fi
+            exit 0
+          fi
+
+          pg_ctl -D "$PGDATA" status >/dev/null 2>&1 || pg_ctl -D "$PGDATA" -l "$PGDATA/server.log" start
+          command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
+
+          if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+            echo "[*] Already running (supervisor pid $(cat "$PIDFILE"))."
+          else
+            nohup ./start.sh "$@" > artex.log 2>&1 &
+            echo $! > "$PIDFILE"
+            echo "[+] ARTEX starting (supervisor pid $(cat "$PIDFILE"))."
+          fi
+          echo "[+] Open http://127.0.0.1:8787 in your phone browser. Logs: tail -f artex.log"
+          RUN_EOF
+
+          cat > bundle/TERMUX.md <<'MD_EOF'
+          # ARTEX on Termux (Android)
+
+          1. Install Termux from F-Droid or GitHub releases (Play Store build is broken).
+          2. Download the tar.gz for your CPU (almost all phones: **arm64**) and extract
+             it **inside $HOME** (never /sdcard - it is mounted noexec):
+                 tar xzf artex-*-termux-arm64.tar.gz
+                 cd artex-*-termux-arm64
+          3. ./install-termux.sh      # installs PostgreSQL, creates DB + config.json
+          4. ./run-termux.sh          # starts in background
+          5. Open http://127.0.0.1:8787 in your phone browser.
+
+          Stop:      ./run-termux.sh stop
+          Logs:      tail -f artex.log
+          Custom port: ./run-termux.sh -addr :9000
+
+          Keep it alive: Android kills background apps. Disable battery optimization
+          for Termux in Android settings; the run script already calls termux-wake-lock.
+          On Android 12+ the "phantom process killer" may still kill children; if so,
+          search "Termux phantom process killer" for the adb workaround.
+
+          Update: replace the `artex` binary with a newer build, keep config.json.
+          MD_EOF
+
+          for arch in arm64 arm amd64; do
+            work="bundle/linux-$arch"
+            mkdir -p "$work"
+            unzip -q "dist/artex-${VER}-linux-${arch}.zip" -d "$work"
+            root="$work/artex-${VER}-linux-${arch}"
+            cp bundle/scripts/install-termux.sh bundle/scripts/run-termux.sh bundle/TERMUX.md "$root/"
+            chmod +x "$root/artex" "$root/start.sh" "$root/install-termux.sh" "$root/run-termux.sh"
+            mv "$root" "$work/artex-${VER}-termux-${arch}"
+            tar -czf "dist/artex-${VER}-termux-${arch}.tar.gz" -C "$work" "artex-${VER}-termux-${arch}"
+          done
+          (cd dist && sha256sum artex-*-termux-*.tar.gz > SHA256SUMS-termux.txt)
+          ls -lh dist/*termux*
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: artex-termux-${{ steps.ver.outputs.version }}
+          path: |
+            dist/artex-*-termux-*.tar.gz
+            dist/SHA256SUMS-termux.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.make_release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.version }}
+          name: ARTEX ${{ steps.ver.outputs.version }} — Termux/Android prebuilt
+          body: |
+            Static Android/Termux builds (arm64 = modern phones, arm = 32-bit ARMv7, amd64 = emulators).
+            On the phone (Termux):
