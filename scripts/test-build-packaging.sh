@@ -11,6 +11,7 @@ cat > "$tmp/bin/go" <<'GO'
 #!/usr/bin/env bash
 set -euo pipefail
 [ "${1:-}" = build ] || exit 90
+printf '%s|%s\n' "$GOOS" "$*" >> "$TMP_GO_ARGS"
 output=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -24,6 +25,7 @@ printf '%s\n' '#!/bin/sh' 'exit 0' > "$output"
 chmod +x "$output"
 GO
 chmod +x "$tmp/bin/go"
+export TMP_GO_ARGS="$tmp/go-build.args"
 
 check_rebuild() (
   name=artex-fixture-linux-amd64
@@ -194,7 +196,17 @@ run_case() (
   export ARTEX_OUTPUT_DIR="$fixture/dist" ARTEX_PACKAGE_DIR="$fixture/packages"
   unset ARTEX_TARGETS ARTEX_OUTPUT ARTEX_RELEASE
   if [ -n "$custom_name" ]; then export ARTEX_OUTPUT="$fixture/custom output/$custom_name"; fi
+  : > "$TMP_GO_ARGS"
   bash build.sh > build.log 2>&1 || { cat build.log >&2; return 1; }
+
+  if [ "$goos" = linux ]; then
+    grep -E "^linux\\|.*-buildmode=pie" "$TMP_GO_ARGS" >/dev/null
+  else
+    if grep -E "^$goos\\|.*-buildmode=pie" "$TMP_GO_ARGS" >/dev/null; then
+      echo "unexpected PIE build mode for $goos" >&2
+      return 1
+    fi
+  fi
 
   # The launcher, rather than the caller's output path, defines the package's
   # executable name. Check the ZIP itself, then run the Unix launcher.

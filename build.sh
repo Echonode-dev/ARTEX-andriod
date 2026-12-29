@@ -237,11 +237,14 @@ build_target() {
   info "Compiling ${goos}/${goarch}, version ${ARTEX_BUILD_VERSION}${ARTEX_REVISION:+ (${ARTEX_REVISION:0:12})}"
   LDFLAGS="-s -w -buildid= -X main.version=${ARTEX_BUILD_VERSION}"
   [ -n "${ARTEX_REVISION:-}" ] && LDFLAGS="${LDFLAGS} -X main.revision=${ARTEX_REVISION}"
+  BUILD_MODE_ARGS=()
+  [ "$goos" = "linux" ] && BUILD_MODE_ARGS=(-buildmode=pie)
   GOSUMDB="$ARTEX_GOSUMDB" \
   CGO_ENABLED=0 \
   GOOS="$goos" \
   GOARCH="$goarch" \
   go build \
+    "${BUILD_MODE_ARGS[@]}" \
     -tags embedui \
     -trimpath \
     -ldflags "${LDFLAGS}" \
