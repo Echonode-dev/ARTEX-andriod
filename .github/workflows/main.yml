@@ -24,16 +24,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # ─── Native ARM builds (arm64 + arm) ───────────────────────────────
-  # Cross-compiling linux/arm64 from x86_64 produces malformed ELF
-  # binaries that Android/bionic rejects (e_type: EXEC, bad shdr).
-  # Building natively on ubuntu-24.04-arm guarantees correct PIE output.
+  # ─── Native Android ARM64 build ────────────────────────────────────
   build-arm:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     strategy:
       matrix:
-        arch: [arm64, arm]
+        arch: [arm64]
     steps:
       - name: Checkout artex source
         uses: actions/checkout@v4
@@ -65,16 +62,16 @@ jobs:
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
-      - name: Build for linux/${{ matrix.arch }} (native)
+      - name: Build for android/${{ matrix.arch }} (native)
         env:
           ARTEX_BUILD_VERSION: ${{ steps.ver.outputs.version }}
-          ARTEX_TARGETS: linux/${{ matrix.arch }}
+          ARTEX_TARGETS: android/${{ matrix.arch }}
           ARTEX_COMPRESS: "off"
         run: bash ./build.sh --release
 
-      - name: Verify binary is PIE DYN
+      - name: Verify Android binary is PIE DYN
         run: |
-          BIN="dist/artex-linux-${{ matrix.arch }}/artex"
+          BIN="dist/artex-android-${{ matrix.arch }}/artex"
           file "$BIN"
           TYPE=$(readelf -h "$BIN" | grep Type | awk '{print $2}')
           echo "ELF type: $TYPE"
@@ -82,12 +79,16 @@ jobs:
             echo "::error::Binary is not PIE (type=$TYPE). Android will reject it."
             exit 1
           fi
+          if ! readelf -l "$BIN" | grep -Fq '[Requesting program interpreter: /system/bin/linker64]'; then
+            echo "::error::Binary does not use Android's ARM64 linker."
+            exit 1
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: artex-linux-${{ matrix.arch }}-${{ steps.ver.outputs.version }}
-          path: dist/artex-${{ steps.ver.outputs.version }}-linux-${{ matrix.arch }}.zip
+          name: artex-android-${{ matrix.arch }}-${{ steps.ver.outputs.version }}
+          path: dist/artex-${{ steps.ver.outputs.version }}-android-${{ matrix.arch }}.zip
           if-no-files-found: error
 
   # ─── AMD64 build (cross-compile from x86 is fine for amd64) ───────
@@ -145,6 +146,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Checkout artex source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event_name == 'workflow_dispatch' && inputs.source_repo || github.repository }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref || github.ref }}
+          fetch-depth: 0
+
       - name: Compute version (same logic as build jobs)
         id: ver
         run: |
@@ -158,7 +166,7 @@ jobs:
       - name: Download all arch artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: artex-linux-*-${{ steps.ver.outputs.version }}
+          pattern: artex-*-${{ steps.ver.outputs.version }}
           merge-multiple: true
           path: zips
 
@@ -255,10 +263,8 @@ jobs:
           # ARTEX on Termux (Android)
 
           1. Install Termux from F-Droid or GitHub releases (Play Store build is broken).
-          2. Download the tar.gz for your CPU (`uname -m`):
+          2. Download the ARM64 tar.gz for your device (`uname -m`):
                aarch64  → arm64    (almost all modern phones)
-               armv7l   → arm      (32-bit Termux userspace)
-               x86_64   → amd64    (emulator)
              Extract INSIDE $HOME (never /sdcard — it is noexec):
                  tar xzf artex-*-termux-arm64.tar.gz
                  cd artex-*-termux-arm64
@@ -276,16 +282,18 @@ jobs:
           Update: replace the `artex` binary with a newer build, keep config.json.
           MD_EOF
 
-          for arch in arm64 arm amd64; do
-            zip="zips/artex-${VER}-linux-${arch}.zip"
+          for target in android/arm64 linux/amd64; do
+            os="${target%%/*}"
+            arch="${target##*/}"
+            zip="zips/artex-${VER}-${os}-${arch}.zip"
             if [ ! -f "$zip" ]; then
-              echo "::warning::Missing zip for $arch, skipping"
+              echo "::warning::Missing zip for $target, skipping"
               continue
             fi
-            work="bundle/linux-$arch"
+            work="bundle/${os}-${arch}"
             mkdir -p "$work"
             unzip -q "$zip" -d "$work"
-            root="$work/artex-${VER}-linux-${arch}"
+            root="$work/artex-${VER}-${os}-${arch}"
             cp bundle/scripts/install-termux.sh bundle/scripts/run-termux.sh bundle/TERMUX.md "$root/"
             chmod +x "$root/artex" "$root/start.sh" "$root/install-termux.sh" "$root/run-termux.sh"
             mv "$root" "$work/artex-${VER}-termux-${arch}"

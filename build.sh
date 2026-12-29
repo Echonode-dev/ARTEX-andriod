@@ -2,7 +2,7 @@
 # ARTEX cross-platform release builder.
 #
 # The default mode builds one target and embeds the already-exported frontend.
-# `./build.sh --release` builds and packages all supported desktop/server targets.
+# `./build.sh --release` builds and packages the default desktop/server targets.
 #
 # Environment variables:
 #   ARTEX_TARGET_OS=linux             One target OS in single-target mode.
@@ -221,8 +221,8 @@ build_target() {
   goos="${target%%/*}"
   goarch="${target##*/}"
   case "$goos" in
-    linux|darwin|windows) ;;
-    *) die "unsupported OS: $goos (supported: linux, darwin, windows)" ;;
+    linux|android|darwin|windows) ;;
+    *) die "unsupported OS: $goos (supported: linux, android, darwin, windows)" ;;
   esac
 
   binary_name="artex"

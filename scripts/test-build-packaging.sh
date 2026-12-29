@@ -241,4 +241,5 @@ PY
 
 run_case default-output linux ""
 run_case custom-unix-output linux custom-panel
+run_case android-target android ""
 run_case custom-windows-output windows custom-panel.exe
